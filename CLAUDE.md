@@ -26,11 +26,15 @@ done
 
 # Lint (CI runs these with -D warnings)
 cargo fmt --check
-cargo clippy
-cargo clippy --no-default-features --features sim
+cargo clippy --all-targets
+cargo clippy --all-targets --no-default-features --features sim
+
+# Unit tests (CI runs both; sim needs SDL2)
+cargo test
+cargo test --no-default-features --features sim
 ```
 
-There are no automated tests. `cargo check` + `cargo clippy` are the verification loop.
+Tests are inline `#[cfg(test)] mod tests` in each module (it's a binary crate, so there is no `tests/` dir). Pages are checked as text through Ratatui's `TestBackend`; `main.rs` drives the real mousefood path into an in-memory `DrawTarget` to check icon placement. Some tests sample the live host via `sysinfo`.
 
 ## Building a .deb Package
 
@@ -95,5 +99,5 @@ The codebase is split into five files:
 
 ## CI
 
-- **CI** (`ci.yml`): `cargo fmt --check` and `cargo clippy` with `-D warnings` for `hw` and `sim`. Run the same locally before pushing.
+- **CI** (`ci.yml`): `cargo fmt --check`, `cargo clippy --all-targets` and `cargo test` with `-D warnings` for `hw` and `sim`. Run the same locally before pushing.
 - **Screenshots** (`screenshots.yml`): on PRs, renders before/after PNGs and comments links to them; on pushes to `main`, builds the sim to warm the cargo cache for future PRs.
