@@ -6,6 +6,9 @@ Wants=network-online.target
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/pipulse
+# Dim after N seconds without a button press (0 = never) to L percent.
+#Environment=PIPULSE_DIM_TIMEOUT=300
+#Environment=PIPULSE_DIM_LEVEL=10
 Restart=on-failure
 RestartSec=5
 
