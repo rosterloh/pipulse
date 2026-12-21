@@ -240,3 +240,65 @@ impl Demo {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_handles_zero_and_overflow() {
+        assert_eq!(percent(0, 0), 0);
+        assert_eq!(percent(5, 0), 0);
+        assert_eq!(percent(0, 100), 0);
+        assert_eq!(percent(1, 3), 33);
+        assert_eq!(percent(100, 100), 100);
+        assert_eq!(percent(150, 100), 100);
+    }
+
+    #[test]
+    fn uptime_str_drops_leading_zero_units() {
+        assert_eq!(uptime_str(0), "0m");
+        assert_eq!(uptime_str(59), "0m");
+        assert_eq!(uptime_str(60), "1m");
+        assert_eq!(uptime_str(3599), "59m");
+        assert_eq!(uptime_str(3600), "1h 0m");
+        assert_eq!(uptime_str(86_399), "23h 59m");
+        assert_eq!(uptime_str(86_400), "1d 0h 0m");
+        assert_eq!(uptime_str(2 * 86_400 + 4 * 3600 + 12 * 60), "2d 4h 12m");
+    }
+
+    /// Smoke test against the machine running the tests.
+    #[test]
+    fn live_sample_is_in_range() {
+        let mut m = Metrics::new();
+        let s = m.sample();
+        assert!(s.cpu_pct <= 100);
+        assert!(s.mem_pct <= 100);
+        assert!(s.disk_pct <= 100);
+        assert!(s.cores >= 1);
+        assert!(!s.hostname.is_empty());
+        assert!(!s.uptime.is_empty());
+        assert_eq!(s.time.len(), 5, "time {:?}", s.time);
+        assert_eq!(s.time.as_bytes()[2], b':');
+        if s.iface.is_empty() {
+            assert_eq!(s.ip, "no ip");
+        } else {
+            assert!(s.ip.parse::<std::net::Ipv4Addr>().is_ok(), "ip {:?}", s.ip);
+        }
+    }
+
+    #[cfg(feature = "sim")]
+    #[test]
+    fn demo_data_is_deterministic_and_in_range() {
+        for i in 0..1000 {
+            assert!(Demo::cpu(i) <= 100);
+            let (rx, tx) = Demo::rates(i);
+            assert!(rx > 0 && tx > 0);
+        }
+        let (mut a, mut b) = (Demo::new(), Demo::new());
+        let (a0, a1) = (a.sample(), a.sample());
+        let b0 = b.sample();
+        assert_eq!((a0.rx_bps, a0.tx_bps), (b0.rx_bps, b0.tx_bps));
+        assert_ne!((a0.rx_bps, a0.tx_bps), (a1.rx_bps, a1.tx_bps));
+    }
+}

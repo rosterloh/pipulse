@@ -7,6 +7,7 @@ on:
 
 jobs:
   lint:
+    name: Lint and test
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -36,7 +37,13 @@ jobs:
         run: cargo fmt --check
 
       - name: Clippy (hw)
-        run: cargo clippy
+        run: cargo clippy --all-targets
 
       - name: Clippy (sim)
-        run: cargo clippy --no-default-features --features sim
+        run: cargo clippy --all-targets --no-default-features --features sim
+
+      - name: Test (hw)
+        run: cargo test
+
+      - name: Test (sim)
+        run: cargo test --no-default-features --features sim

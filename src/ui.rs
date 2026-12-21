@@ -381,3 +381,179 @@ pub fn render<B: Backend>(
     })?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, buffer::Buffer};
+
+    /// Terminal size given by mousefood's 7x13 font on the 240x240 panel.
+    const COLS: u16 = 34;
+    const ROWS: u16 = 18;
+
+    fn snap() -> Snapshot {
+        Snapshot {
+            ip: "192.168.1.42".into(),
+            iface: "wlan0".into(),
+            hostname: "pipulse".into(),
+            cpu_pct: 37,
+            mem_pct: 61,
+            mem_used: 2_620_000_000,
+            disk_pct: 28,
+            temp: Some(52.3),
+            uptime: "2d 4h 12m".into(),
+            load: [0.45, 0.38, 0.31],
+            cores: 4,
+            time: "21:47".into(),
+            rx_bps: 1_500_000,
+            tx_bps: 2_000,
+            rx_total: 18_400_000_000,
+            tx_total: 2_100_000_000,
+        }
+    }
+
+    fn draw(snap: Snapshot, page: Page) -> Buffer {
+        let cpu: VecDeque<u64> = (0..40).map(|i| i * 2).collect();
+        let rx: VecDeque<u64> = (0..40).map(|i| i * 100_000).collect();
+        let tx: VecDeque<u64> = [5_000, 2_000].into();
+        let state = AppState {
+            snap,
+            page,
+            cpu_history: &cpu,
+            rx_history: &rx,
+            tx_history: &tx,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(COLS, ROWS)).unwrap();
+        render(&mut terminal, &state).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn lines(buf: &Buffer) -> Vec<String> {
+        buf.content
+            .chunks(buf.area.width as usize)
+            .map(|row| row.iter().map(|c| c.symbol()).collect())
+            .collect()
+    }
+
+    /// Foreground colour of the first cell of `needle` on row `y`.
+    fn fg_of(buf: &Buffer, y: usize, needle: &str) -> Color {
+        let line = &lines(buf)[y];
+        let x = line[..line.find(needle).expect(needle)].chars().count();
+        buf[(x as u16, y as u16)].fg
+    }
+
+    #[test]
+    fn pages_cycle() {
+        assert!(Page::default() == Page::Overview);
+        for page in [Page::Overview, Page::Network] {
+            assert!(page.next() != page);
+            assert!(page.next().prev() == page);
+            assert!(page.prev().next() == page);
+        }
+        assert_eq!(Page::Network.index(), Page::COUNT);
+    }
+
+    #[test]
+    fn thresholds() {
+        assert_eq!(traffic_color(49, 50, 80), GREEN);
+        assert_eq!(traffic_color(50, 50, 80), AMBER);
+        assert_eq!(traffic_color(80, 50, 80), RED);
+        assert_eq!(temp_color(54.9), GREEN);
+        assert_eq!(temp_color(55.0), AMBER);
+        assert_eq!(temp_color(70.0), RED);
+        assert_eq!(load_color(3.9, 4), GREEN);
+        assert_eq!(load_color(4.0, 4), AMBER);
+        assert_eq!(load_color(8.0, 4), RED);
+        // Zero cores is treated as one rather than dividing the scale away
+        assert_eq!(load_color(0.5, 0), GREEN);
+        assert_eq!(load_color(1.0, 0), AMBER);
+    }
+
+    #[test]
+    fn byte_formatting() {
+        assert_eq!(fmt_bytes(0), "0 B");
+        assert_eq!(fmt_bytes(999), "999 B");
+        assert_eq!(fmt_bytes(1_000), "1 KB");
+        assert_eq!(fmt_bytes(999_499), "999 KB");
+        assert_eq!(fmt_bytes(1_000_000), "1.0 MB");
+        assert_eq!(fmt_bytes(18_400_000_000), "18.4 GB");
+        assert_eq!(fmt_rate(1_500_000), "1.5 MB/s");
+    }
+
+    #[test]
+    fn latest_keeps_newest_samples() {
+        let h: VecDeque<u64> = (0..10).collect();
+        assert_eq!(latest(&h, 3).collect::<Vec<_>>(), [7, 8, 9]);
+        assert_eq!(latest(&h, 20).count(), 10);
+        assert_eq!(latest(&VecDeque::new(), 5).count(), 0);
+    }
+
+    #[test]
+    fn overview_layout() {
+        let buf = draw(snap(), Page::Overview);
+        let l = lines(&buf);
+        assert!(l[0].starts_with("pipulse"), "{:?}", l[0]);
+        assert!(l[0].ends_with("21:47 ●○"), "{:?}", l[0]);
+        assert!(l[2].starts_with("CPU  37%"), "{:?}", l[2]);
+        assert!(l[6].starts_with("Mem  61%"), "{:?}", l[6]);
+        assert!(l[6].ends_with(" 2.4G"), "{:?}", l[6]);
+        assert!(l[8].starts_with("Dsk  28%"), "{:?}", l[8]);
+        // main.rs draws icons over ICON_PAD on these rows
+        let row = OVERVIEW_ICON_ROW as usize;
+        let expect = [
+            "192.168.1.42",
+            "temp 52.3°C",
+            "up   2d 4h 12m",
+            "load 0.45 0.38 0.31",
+        ];
+        for (i, text) in expect.into_iter().enumerate() {
+            let line = &l[row + 2 * i];
+            assert_eq!(
+                line.trim_end(),
+                format!("{ICON_PAD}{text}"),
+                "row {}",
+                row + 2 * i
+            );
+        }
+        assert_eq!(fg_of(&buf, 2, "37%"), GREEN);
+        assert_eq!(fg_of(&buf, row + 2, "52.3"), GREEN);
+    }
+
+    #[test]
+    fn overview_colours_follow_thresholds() {
+        let mut s = snap();
+        s.cpu_pct = 90;
+        s.mem_pct = 70;
+        s.temp = Some(75.0);
+        s.load = [9.0, 1.0, 1.0];
+        let buf = draw(s, Page::Overview);
+        let row = OVERVIEW_ICON_ROW as usize;
+        assert_eq!(fg_of(&buf, 2, "90%"), RED);
+        assert_eq!(fg_of(&buf, 6, "70%"), AMBER);
+        assert_eq!(fg_of(&buf, row + 2, "75.0"), RED);
+        assert_eq!(fg_of(&buf, row + 6, "9.00"), RED);
+    }
+
+    #[test]
+    fn overview_without_temperature() {
+        let mut s = snap();
+        s.temp = None;
+        let l = lines(&draw(s, Page::Overview));
+        let row = OVERVIEW_ICON_ROW as usize + 2;
+        assert_eq!(l[row].trim_end(), format!("{ICON_PAD}temp --"));
+    }
+
+    #[test]
+    fn network_layout() {
+        let l = lines(&draw(snap(), Page::Network));
+        assert!(l[0].starts_with("Network"), "{:?}", l[0]);
+        assert!(l[0].ends_with("21:47 ○●"), "{:?}", l[0]);
+        assert!(l[2].starts_with("wlan0 192.168.1.42"), "{:?}", l[2]);
+        // Current is the newest history sample, peak the largest
+        assert!(l[4].starts_with("Rx ↓ 3.9 MB/s"), "{:?}", l[4]);
+        assert!(l[4].ends_with("peak 3.9 MB/s"), "{:?}", l[4]);
+        assert!(l[10].starts_with("Tx ↑ 2 KB/s"), "{:?}", l[10]);
+        assert!(l[10].ends_with("peak 5 KB/s"), "{:?}", l[10]);
+        assert_eq!(l[17].trim_end(), "total ↓ 18.4 GB  ↑ 2.1 GB");
+    }
+}

@@ -347,3 +347,93 @@ fn run_sim() -> Result<(), AppError> {
         std::thread::sleep(POLL);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::convert::Infallible;
+
+    const SIZE: u32 = 240;
+
+    /// Headless stand-in for the 240x240 panel.
+    struct Canvas(Vec<Rgb565>);
+
+    impl Canvas {
+        fn new() -> Self {
+            Self(vec![Rgb565::BLACK; (SIZE * SIZE) as usize])
+        }
+
+        fn lit(&self, xs: std::ops::Range<u32>, ys: std::ops::Range<u32>) -> usize {
+            ys.flat_map(|y| xs.clone().map(move |x| (x, y)))
+                .filter(|&(x, y)| self.0[(y * SIZE + x) as usize] != Rgb565::BLACK)
+                .count()
+        }
+    }
+
+    impl OriginDimensions for Canvas {
+        fn size(&self) -> Size {
+            Size::new(SIZE, SIZE)
+        }
+    }
+
+    impl DrawTarget for Canvas {
+        type Color = Rgb565;
+        type Error = Infallible;
+
+        fn draw_iter<I: IntoIterator<Item = Pixel<Rgb565>>>(
+            &mut self,
+            px: I,
+        ) -> Result<(), Infallible> {
+            for Pixel(p, c) in px {
+                if (0..SIZE as i32).contains(&p.x) && (0..SIZE as i32).contains(&p.y) {
+                    self.0[(p.y as u32 * SIZE + p.x as u32) as usize] = c;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn push_bounded_keeps_newest() {
+        let mut h = VecDeque::new();
+        for i in 0..HISTORY_LEN as u64 + 5 {
+            push_bounded(&mut h, i);
+        }
+        assert_eq!(h.len(), HISTORY_LEN);
+        assert_eq!(h.front(), Some(&5));
+        assert_eq!(h.back(), Some(&(HISTORY_LEN as u64 + 4)));
+    }
+
+    #[test]
+    fn terminal_fits_panel() {
+        let mut canvas = Canvas::new();
+        let terminal = new_terminal(&mut canvas).unwrap();
+        let size = terminal.size().unwrap();
+        assert_eq!((size.width, size.height), (34, 18));
+        assert!(CHAR_H * size.height as i32 <= SIZE as i32);
+    }
+
+    /// Samples live metrics, draws both pages and checks the icons land in
+    /// the blank space Ratatui leaves for them on the Overview rows.
+    #[test]
+    fn tick_draws_overview_icons() {
+        let mut canvas = Canvas::new();
+        let mut terminal = new_terminal(&mut canvas).unwrap();
+        let mut app = App::new();
+        app.tick(&mut terminal).unwrap();
+        assert_eq!(app.cpu_history.len(), 1);
+
+        let display = terminal.backend_mut().display_mut();
+        let row_h = 2 * CHAR_H as u32;
+        let base = ui::OVERVIEW_ICON_ROW as u32 * CHAR_H as u32;
+        for i in 0..4 {
+            let y = base + i * row_h;
+            assert!(display.lit(0..18, y..y + row_h) > 0, "icon {i} missing");
+        }
+
+        app.set_page(ui::Page::Network, &mut terminal).unwrap();
+        app.tick(&mut terminal).unwrap();
+        assert!(app.page == ui::Page::Network);
+        assert_eq!(app.rx_history.len(), 2);
+    }
+}
