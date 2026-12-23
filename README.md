@@ -29,6 +29,20 @@ Gauge values turn amber at warn thresholds and red at critical (CPU: 50/80%, Mem
 
 Updates once per second. The buttons switch between the Overview and Network pages.
 
+## Dimming
+
+The display stays at full brightness until no button has been pressed for `PIPULSE_DIM_TIMEOUT` seconds, then dims to `PIPULSE_DIM_LEVEL` percent (default 10; `0` turns the backlight off). The next press only wakes the display; it does not change page. A timeout of `0` (the default) keeps the display at full brightness.
+
+On the Pi, set these with a drop-in (`sudo systemctl edit pipulse`):
+
+```ini
+[Service]
+Environment=PIPULSE_DIM_TIMEOUT=300
+Environment=PIPULSE_DIM_LEVEL=10
+```
+
+The backlight (GPIO 22) has no hardware PWM, so levels between 0 and 100 use software PWM at 200 Hz.
+
 ## Build & run
 
 ```bash
@@ -55,6 +69,8 @@ The simulator shows the 240×240 screen on a mock Mini PiTFT board, scaled 3× w
 | `A` / `↑` / `←` | Top button (A): previous page |
 | `B` / `↓` / `→` | Bottom button (B): next page |
 | `Esc` | Quit |
+
+The dimming variables above work in the simulator too; the LCD colours are scaled to the dimmed level.
 
 Set `PIPULSE_DEMO=1` to show fixed sample data with the network history pre-filled, and `PIPULSE_PAGE=network` to start on the Network page. The screenshots above are generated with:
 

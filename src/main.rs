@@ -1,3 +1,4 @@
+mod dimmer;
 mod display;
 #[cfg(all(feature = "hw", not(feature = "sim")))]
 mod input;
@@ -250,19 +251,26 @@ fn run_hw() -> Result<(), AppError> {
     let mut terminal = new_terminal(&mut hw.display)?;
     let mut buttons = input::ButtonReader::new()?;
     let mut app = App::new();
+    let mut dimmer = dimmer::Dimmer::new(dimmer::Config::from_env(), Instant::now());
     let mut next_tick = Instant::now();
 
     loop {
         // Handle button presses (edge-triggered, active-low); a page change
-        // redraws straight away rather than waiting for the next tick.
+        // redraws straight away rather than waiting for the next tick. A
+        // press while dimmed only wakes the display.
         let page = match buttons.poll()? {
             input::ButtonEvent::Next => Some(app.page.next()),
             input::ButtonEvent::Prev => Some(app.page.prev()),
             input::ButtonEvent::None => None,
         };
-        if let Some(page) = page {
+        if let Some(page) = page
+            && !dimmer.press(Instant::now())
+        {
             app.set_page(page, &mut terminal)?;
             next_tick = Instant::now();
+        }
+        if let Some(level) = dimmer.update(Instant::now()) {
+            hw.backlight.set(level)?;
         }
 
         if Instant::now() >= next_tick {
@@ -301,6 +309,7 @@ fn run_sim() -> Result<(), AppError> {
     if std::env::var("PIPULSE_PAGE").as_deref() == Ok("network") {
         app.page = ui::Page::Network;
     }
+    let mut dimmer = dimmer::Dimmer::new(dimmer::Config::from_env(), Instant::now());
     let mut next_tick = Instant::now();
     let mut dirty = false;
 
@@ -326,12 +335,15 @@ fn run_sim() -> Result<(), AppError> {
                 } => {
                     if let Some(b) = button(keycode) {
                         device.set_pressed(b, true);
-                        let page = match b {
-                            Button::A => app.page.prev(),
-                            Button::B => app.page.next(),
-                        };
-                        app.set_page(page, &mut terminal)?;
-                        next_tick = Instant::now();
+                        dirty = true;
+                        if !dimmer.press(Instant::now()) {
+                            let page = match b {
+                                Button::A => app.page.prev(),
+                                Button::B => app.page.next(),
+                            };
+                            app.set_page(page, &mut terminal)?;
+                            next_tick = Instant::now();
+                        }
                     }
                 }
                 SimulatorEvent::KeyUp { keycode, .. } => {
@@ -342,6 +354,10 @@ fn run_sim() -> Result<(), AppError> {
                 }
                 _ => {}
             }
+        }
+        if let Some(level) = dimmer.update(Instant::now()) {
+            device.set_brightness(level);
+            dirty = true;
         }
 
         std::thread::sleep(POLL);

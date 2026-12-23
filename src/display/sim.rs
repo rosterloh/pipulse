@@ -54,6 +54,8 @@ pub struct Device {
     frame: SimulatorDisplay<Rgb565>,
     scale: u32,
     pressed: [bool; 2],
+    /// Backlight brightness in percent.
+    brightness: u8,
 }
 
 impl Device {
@@ -71,7 +73,13 @@ impl Device {
             frame,
             scale,
             pressed: [false; 2],
+            brightness: crate::dimmer::MAX,
         }
+    }
+
+    /// Simulates the backlight by scaling the LCD colours; call `present` after.
+    pub fn set_brightness(&mut self, percent: u8) {
+        self.brightness = percent.min(crate::dimmer::MAX);
     }
 
     pub fn set_pressed(&mut self, button: Button, pressed: bool) {
@@ -148,7 +156,7 @@ impl Device {
         let s = self.scale;
         let origin = Point::new((SCREEN_X * s) as i32, (SCREEN_Y * s) as i32);
         for p in screen.bounding_box().points() {
-            let color = screen.get_pixel(p);
+            let color = scale(screen.get_pixel(p), self.brightness);
             let top_left = origin + p * s as i32;
             if s == 1 {
                 Pixel(top_left, color).draw(&mut self.frame).ok();
@@ -166,5 +174,11 @@ impl Device {
 
 /// Darkens a colour to ~40% for the gaps between LCD pixels.
 fn dim(c: Rgb565) -> Rgb565 {
-    Rgb565::new(c.r() * 2 / 5, c.g() * 2 / 5, c.b() * 2 / 5)
+    scale(c, 40)
+}
+
+/// Scales a colour to `percent` of its brightness.
+fn scale(c: Rgb565, percent: u8) -> Rgb565 {
+    let f = |v: u8| (u16::from(v) * u16::from(percent) / 100) as u8;
+    Rgb565::new(f(c.r()), f(c.g()), f(c.b()))
 }
