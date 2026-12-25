@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::time::Instant;
 use sysinfo::{Components, Disks, Networks, System};
 
@@ -30,12 +32,15 @@ pub struct Snapshot {
 }
 
 /// Long-lived sysinfo handles, refreshed in place on every sample rather than
-/// rebuilt from scratch.
+/// rebuilt from scratch. A source that could not be opened is `None` and its
+/// metrics show their fallback values.
 pub struct Metrics {
-    sys: System,
-    networks: Networks,
-    disks: Disks,
-    components: Components,
+    sys: Option<System>,
+    networks: Option<Networks>,
+    disks: Option<Disks>,
+    components: Option<Components>,
+    /// Sources whose failure has been logged, so it isn't repeated every sample.
+    logged: HashSet<&'static str>,
     net_iface: String,
     prev_rx: u64,
     prev_tx: u64,
@@ -44,12 +49,15 @@ pub struct Metrics {
 
 impl Metrics {
     pub fn new() -> Self {
-        let mut sys = System::new();
-        sys.refresh_cpu_usage();
-        let networks = Networks::new_with_refreshed_list();
-        let (net_iface, prev_rx, prev_tx) = match primary_iface(&networks) {
+        let mut logged = HashSet::new();
+        let mut sys = ok_or_log(&mut logged, "system", System::new());
+        if let Some(sys) = &mut sys {
+            sys.refresh_cpu_usage();
+        }
+        let networks = ok_or_log(&mut logged, "networks", Networks::new_with_refreshed_list());
+        let (net_iface, prev_rx, prev_tx) = match networks.as_ref().and_then(primary_iface) {
             Some((name, _)) => {
-                let (rx, tx) = iface_totals(&networks, name);
+                let (rx, tx) = iface_totals(networks.as_ref(), name);
                 (name.to_string(), rx, tx)
             }
             None => (String::new(), 0, 0),
@@ -57,8 +65,13 @@ impl Metrics {
         Self {
             sys,
             networks,
-            disks: Disks::new_with_refreshed_list(),
-            components: Components::new_with_refreshed_list(),
+            disks: ok_or_log(&mut logged, "disks", Disks::new_with_refreshed_list()),
+            components: ok_or_log(
+                &mut logged,
+                "components",
+                Components::new_with_refreshed_list(),
+            ),
+            logged,
             net_iface,
             prev_rx,
             prev_tx,
@@ -67,37 +80,58 @@ impl Metrics {
     }
 
     pub fn sample(&mut self) -> Snapshot {
-        self.sys.refresh_cpu_usage();
-        self.sys.refresh_memory();
-        // `true` also picks up interfaces that appeared since the last refresh
-        self.networks.refresh(true);
-        self.components.refresh(false);
-        if let Some(root) = self.disks.list_mut().iter_mut().find(|d| is_root(d)) {
-            root.refresh();
+        let (cpu_pct, mem_used, mem_total) = match &mut self.sys {
+            Some(sys) => {
+                sys.refresh_cpu_usage();
+                sys.refresh_memory();
+                (
+                    sys.global_cpu_usage().min(100.0) as u8,
+                    sys.used_memory(),
+                    sys.total_memory(),
+                )
+            }
+            None => (0, 0, 0),
+        };
+        if let Some(networks) = &mut self.networks {
+            // `true` also picks up interfaces that appeared since the last refresh
+            networks.refresh(true);
         }
+        if let Some(components) = &mut self.components {
+            components.refresh(false);
+        }
+        let root = self
+            .disks
+            .as_mut()
+            .and_then(|disks| disks.iter_mut().find(|d| is_root(d)));
+        let disk_pct = root.map_or(0, |root| {
+            root.refresh();
+            let total = root.total_space();
+            percent(total.saturating_sub(root.available_space()), total)
+        });
 
-        let (ip, iface) = match primary_iface(&self.networks) {
+        let (ip, iface) = match self.networks.as_ref().and_then(primary_iface) {
             Some((name, ip)) => (ip, name.to_string()),
             None => ("no ip".into(), String::new()),
         };
         let (rx_bps, tx_bps) = self.net_rates(&iface);
-        let (rx_total, tx_total) = iface_totals(&self.networks, &iface);
-        let la = System::load_average();
+        let (rx_total, tx_total) = iface_totals(self.networks.as_ref(), &iface);
+        let load = ok_or_log(&mut self.logged, "load average", System::load_average())
+            .map_or([0.0; 3], |la| [la.one, la.five, la.fifteen]);
 
         Snapshot {
             ip,
             iface,
-            hostname: System::host_name().unwrap_or_else(|| "?".into()),
-            cpu_pct: self.sys.global_cpu_usage().min(100.0) as u8,
-            mem_pct: percent(self.sys.used_memory(), self.sys.total_memory()),
-            mem_used: self.sys.used_memory(),
-            disk_pct: self.disks.iter().find(|d| is_root(d)).map_or(0, |d| {
-                let total = d.total_space();
-                percent(total.saturating_sub(d.available_space()), total)
-            }),
+            hostname: ok_or_log(&mut self.logged, "hostname", System::host_name())
+                .unwrap_or_else(|| "?".into()),
+            cpu_pct,
+            mem_pct: percent(mem_used, mem_total),
+            mem_used,
+            disk_pct,
             temp: self.cpu_temp(),
-            uptime: uptime_str(System::uptime()),
-            load: [la.one, la.five, la.fifteen],
+            uptime: uptime_str(
+                ok_or_log(&mut self.logged, "uptime", System::uptime()).unwrap_or(0),
+            ),
+            load,
             cores: std::thread::available_parallelism().map_or(1, |n| n.get()),
             time: chrono::Local::now().format("%H:%M").to_string(),
             rx_bps,
@@ -112,7 +146,7 @@ impl Metrics {
     /// this sample reports zero.
     fn net_rates(&mut self, iface: &str) -> (u64, u64) {
         let elapsed = self.last_net.elapsed().as_secs_f64().max(0.001);
-        let (rx, tx) = iface_totals(&self.networks, iface);
+        let (rx, tx) = iface_totals(self.networks.as_ref(), iface);
         let rates = if iface == self.net_iface {
             (
                 (rx.saturating_sub(self.prev_rx) as f64 / elapsed) as u64,
@@ -129,7 +163,8 @@ impl Metrics {
     }
 
     fn cpu_temp(&self) -> Option<f32> {
-        if let Some(temp) = self.components.iter().find_map(|c| c.temperature()) {
+        let mut components = self.components.iter().flat_map(|c| c.iter());
+        if let Some(temp) = components.find_map(|c| c.temperature()) {
             return Some(temp);
         }
         // Fallback for Raspberry Pi thermal zone
@@ -140,27 +175,50 @@ impl Metrics {
     }
 }
 
+/// Unwraps a sysinfo result, logging only the first failure of each source.
+fn ok_or_log<T>(
+    logged: &mut HashSet<&'static str>,
+    source: &'static str,
+    result: Result<T, sysinfo::Error>,
+) -> Option<T> {
+    result
+        .inspect_err(|e| {
+            if logged.insert(source) {
+                eprintln!("pipulse: cannot read {source}: {e}");
+            }
+        })
+        .ok()
+}
+
 /// Returns `(interface_name, ipv4_address)` for the first non-virtual interface
 /// with an IPv4 address. Interfaces are checked in name order so the choice is
 /// stable between samples (e.g. `eth0` is preferred over `wlan0`).
 fn primary_iface(networks: &Networks) -> Option<(&str, String)> {
-    let mut names: Vec<&String> = networks
-        .keys()
-        .filter(|n| !(n.starts_with("lo") || n.starts_with("docker") || n.starts_with("veth")))
-        .collect();
-    names.sort();
-    names.into_iter().find_map(|name| {
-        networks[name]
-            .ip_networks()
-            .iter()
-            .find(|ip| ip.addr.is_ipv4() && !ip.addr.is_loopback())
-            .map(|ip| (name.as_str(), ip.addr.to_string()))
-    })
+    physical_ifaces(networks.keys())
+        .into_iter()
+        .find_map(|name| {
+            networks
+                .get(OsStr::new(name))?
+                .ip_networks()
+                .iter()
+                .find(|ip| ip.addr.is_ipv4() && !ip.addr.is_loopback())
+                .map(|ip| (name, ip.addr.to_string()))
+        })
 }
 
-fn iface_totals(networks: &Networks, iface: &str) -> (u64, u64) {
+/// Non-virtual interface names in name order. Names that aren't UTF-8 are skipped.
+fn physical_ifaces<'a>(names: impl Iterator<Item = &'a OsString>) -> Vec<&'a str> {
+    let mut names: Vec<&str> = names
+        .filter_map(|n| n.to_str())
+        .filter(|n| !(n.starts_with("lo") || n.starts_with("docker") || n.starts_with("veth")))
+        .collect();
+    names.sort_unstable();
+    names
+}
+
+fn iface_totals(networks: Option<&Networks>, iface: &str) -> (u64, u64) {
     networks
-        .get(iface)
+        .and_then(|n| n.get(OsStr::new(iface)))
         .map_or((0, 0), |d| (d.total_received(), d.total_transmitted()))
 }
 
@@ -265,6 +323,49 @@ mod tests {
         assert_eq!(uptime_str(86_399), "23h 59m");
         assert_eq!(uptime_str(86_400), "1d 0h 0m");
         assert_eq!(uptime_str(2 * 86_400 + 4 * 3600 + 12 * 60), "2d 4h 12m");
+    }
+
+    #[test]
+    fn physical_ifaces_are_filtered_and_sorted() {
+        use std::os::unix::ffi::OsStringExt;
+        let mut names: Vec<OsString> = ["wlan0", "veth12ab", "lo", "eth0", "docker0"]
+            .map(OsString::from)
+            .into();
+        names.push(OsString::from_vec(vec![b'e', 0xff]));
+        assert_eq!(physical_ifaces(names.iter()), ["eth0", "wlan0"]);
+    }
+
+    #[test]
+    fn missing_sources_show_fallbacks() {
+        let mut m = Metrics {
+            sys: None,
+            networks: None,
+            disks: None,
+            components: None,
+            logged: HashSet::new(),
+            net_iface: String::new(),
+            prev_rx: 0,
+            prev_tx: 0,
+            last_net: Instant::now(),
+        };
+        let s = m.sample();
+        assert_eq!((s.ip.as_str(), s.iface.as_str()), ("no ip", ""));
+        assert_eq!((s.cpu_pct, s.mem_pct, s.mem_used, s.disk_pct), (0, 0, 0, 0));
+        assert_eq!((s.rx_bps, s.tx_bps, s.rx_total, s.tx_total), (0, 0, 0, 0));
+        // Independent sources still work
+        assert!(!s.hostname.is_empty());
+        assert_eq!(s.time.len(), 5);
+    }
+
+    #[test]
+    fn failures_are_remembered_per_source() {
+        let mut logged = HashSet::new();
+        let err = || Err::<u8, _>(sysinfo::Error::Unsupported);
+        assert_eq!(ok_or_log(&mut logged, "a", Ok(1)), Some(1));
+        assert!(logged.is_empty());
+        assert_eq!(ok_or_log(&mut logged, "a", err()), None);
+        assert_eq!(ok_or_log(&mut logged, "a", err()), None);
+        assert_eq!(logged.len(), 1);
     }
 
     /// Smoke test against the machine running the tests.
