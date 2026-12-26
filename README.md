@@ -17,7 +17,7 @@ Gauge values turn amber at warn thresholds and red at critical (CPU: 50/80%, Mem
 | Metric | Source |
 |---|---|
 | Hostname | `sysinfo` |
-| IPv4 address | `sysinfo` networks (first non-virtual interface by name; skips loopback, docker, veth) |
+| IPv4 address | `sysinfo` networks (first non-virtual interface by name; skips loopback, docker, veth, br-*) |
 | CPU usage % | `sysinfo`, delta between samples |
 | Memory usage % | `sysinfo` used / total |
 | Disk usage % | `sysinfo`, `/` mount |

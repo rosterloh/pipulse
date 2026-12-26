@@ -210,7 +210,12 @@ fn primary_iface(networks: &Networks) -> Option<(&str, String)> {
 fn physical_ifaces<'a>(names: impl Iterator<Item = &'a OsString>) -> Vec<&'a str> {
     let mut names: Vec<&str> = names
         .filter_map(|n| n.to_str())
-        .filter(|n| !(n.starts_with("lo") || n.starts_with("docker") || n.starts_with("veth")))
+        // "br-" is Docker's custom networks; the hyphen keeps real bridges like br0
+        .filter(|n| {
+            !["lo", "docker", "veth", "br-"]
+                .iter()
+                .any(|p| n.starts_with(p))
+        })
         .collect();
     names.sort_unstable();
     names
@@ -328,11 +333,19 @@ mod tests {
     #[test]
     fn physical_ifaces_are_filtered_and_sorted() {
         use std::os::unix::ffi::OsStringExt;
-        let mut names: Vec<OsString> = ["wlan0", "veth12ab", "lo", "eth0", "docker0"]
-            .map(OsString::from)
-            .into();
+        let mut names: Vec<OsString> = [
+            "wlan0",
+            "veth12ab",
+            "lo",
+            "eth0",
+            "docker0",
+            "br-61efbf02b138",
+            "br0",
+        ]
+        .map(OsString::from)
+        .into();
         names.push(OsString::from_vec(vec![b'e', 0xff]));
-        assert_eq!(physical_ifaces(names.iter()), ["eth0", "wlan0"]);
+        assert_eq!(physical_ifaces(names.iter()), ["br0", "eth0", "wlan0"]);
     }
 
     #[test]
